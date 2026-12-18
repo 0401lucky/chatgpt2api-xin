@@ -104,13 +104,24 @@ class SolverPage:
             self.last_error = str(exc)
             print(f"[sentinel-solver] initial page open failed: {exc}", flush=True)
 
-    async def stop(self) -> None:
+    async def _close_context(self) -> None:
+        self._page = None
+        self._opened_at = 0.0
         if self._context is not None:
+            # Keep ownership if close fails. Do not allocate another context on top.
             await self._context.close()
-        if self._browser is not None:
-            await self._browser.close()
-        if self._playwright is not None:
-            await self._playwright.stop()
+            self._context = None
+
+    async def stop(self) -> None:
+        try:
+            await self._close_context()
+        finally:
+            try:
+                if self._browser is not None:
+                    await self._browser.close()
+            finally:
+                if self._playwright is not None:
+                    await self._playwright.stop()
 
     async def page(self) -> Page:
         async with self._lock:
@@ -126,12 +137,7 @@ class SolverPage:
             self._opened_at = 0.0
 
     async def _reopen(self) -> None:
-        if self._context is not None:
-            try:
-                await self._context.close()
-            except Exception:
-                pass
-        self._page = None
+        await self._close_context()
         context_kwargs = {
             "locale": "zh-CN",
             "viewport": {"width": 1280, "height": 800},
@@ -139,7 +145,18 @@ class SolverPage:
         }
         if TIMEZONE:
             context_kwargs["timezone_id"] = TIMEZONE
-        context = await self._browser.new_context(**context_kwargs)
+        self._context = await self._browser.new_context(**context_kwargs)
+        try:
+            await self._open_page(self._context)
+        except BaseException:
+            # Cancellation must release the context and propagate to the caller.
+            try:
+                await self._close_context()
+            except Exception as exc:
+                print(f"[sentinel-solver] context close failed: {type(exc).__name__}", flush=True)
+            raise
+
+    async def _open_page(self, context: BrowserContext) -> None:
         await context.add_init_script(BASE_INIT_SCRIPT)
         await context.add_init_script(VM_SCRIPT)
         await Stealth().apply_stealth_async(context)
@@ -149,10 +166,8 @@ class SolverPage:
         while not await self._is_ready(page):
             if time.monotonic() > deadline:
                 title = await page.title()
-                await context.close()
                 raise RuntimeError(f"chatgpt.com page not ready (title={title!r}), likely stuck on a Cloudflare challenge")
             await asyncio.sleep(1)
-        self._context = context
         self._page = page
         self._opened_at = time.monotonic()
         self.last_error = ""
@@ -199,9 +214,11 @@ solver = SolverPage()
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
-    await solver.start()
-    yield
-    await solver.stop()
+    try:
+        await solver.start()
+        yield
+    finally:
+        await solver.stop()
 
 
 app = FastAPI(title="chatgpt2api sentinel solver", lifespan=lifespan)
